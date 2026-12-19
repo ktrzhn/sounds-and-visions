@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="uk"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Перемішати треки · Sounds and Visions</title>
+<style>
+body{margin:0;background:#111;color:#efe7d2;font:17px/1.55 system-ui}
+main{max-width:460px;margin:6vh auto;padding:24px;text-align:center}
+img{width:95px}h1{font:32px Georgia,serif}small,a{color:#cfb889}
+button{background:#eadbb8;color:#181611;font:inherit;border:1px solid #a78952;border-radius:8px;padding:13px 20px;margin:6px;cursor:pointer}
+#undo{color:#efe7d2;background:none}progress{width:95%;accent-color:#c8ac72}
+</style>
+<main><img src="images/logo.png" alt="Sounds and Visions">
+<h1>Перемішати плейлист</h1>
+<a href="https://open.spotify.com/playlist/0JyOE4AmAudrzP9d1QFJE8" target="_blank" rel="noopener">Відкрити у Spotify ↗</a>
+<p id="status" role="status">Увійди в Spotify з акаунта, який може редагувати цей плейлист.</p>
+<progress hidden></progress>
+<button id="login">Увійти через Spotify</button>
+<button id="mix" hidden>Перемішати треки</button>
+<button id="undo" hidden>Відновити попередній порядок</button>
+<p><small>Порядок зміниться в самому Spotify. Під час роботи тримай вкладку відкритою й не редагуй плейлист. Копія порядку зберігається в цьому браузері.</small></p>
+</main>
+<script type="module">
+const client_id='9f59c130b5664d40ab8053f0f139aa1d', id='0JyOE4AmAudrzP9d1QFJE8';
+const redirect_uri='https://ktrzhn.github.io/sounds-and-visions/shuffle.html';
+const key='deck-'+id, endpoint='https://api.spotify.com/v1/playlists/'+id+'/items';
+const $=s=>document.querySelector(s), login=$('#login'), mix=$('#mix'), undo=$('#undo'), bar=$('progress');
+const say=t=>$('#status').textContent=t;
+let token, busy=false, plan, expiry=0;
+const encode=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+const nonce=()=>encode(crypto.getRandomValues(new Uint8Array(32)));
+function controls(){
+ const signed=token && Date.now()<expiry;
+ login.hidden=busy||!!signed;
+ mix.hidden=busy||!signed;
+ undo.hidden=busy||!signed||!plan;
+ mix.textContent=plan?.pending?'Продовжити перемішування':'Перемішати треки';
+ bar.hidden=!busy;
+}
+login.onclick=async()=>{
+ try{
+ const verifier=nonce(),state=nonce();
+ const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(verifier));
+ sessionStorage.setItem(key,JSON.stringify({state,verifier}));
+ location.assign('https://accounts.spotify.com/authorize?'+new URLSearchParams({
+ client_id,redirect_uri,state,response_type:'code',code_challenge:encode(hash),code_challenge_method:'S256',
+ scope:'playlist-read-private playlist-modify-public playlist-modify-private'}));
+ }catch{say('Дозволь збереження даних у браузері та повтори вхід.')}
+};
+async function init(){
+ const q=new URLSearchParams(location.search);
+ history.replaceState(null,'',location.pathname);
+ plan=JSON.parse(localStorage.getItem(key));
+ if(q.has('error'))throw Error('Spotify не підтвердив вхід.');
+ if(!q.has('code'))return;
+ const auth=JSON.parse(sessionStorage.getItem(key));
+ sessionStorage.removeItem(key);
+ if(!auth||q.get('state')!==auth.state)throw Error('Повтори вхід у цій вкладці.');
+ login.hidden=true; say('Підключаю Spotify…');
+ const r=await fetch('https://accounts.spotify.com/api/token',{method:'POST',body:new URLSearchParams({
+ client_id,redirect_uri,grant_type:'authorization_code',code:q.get('code'),code_verifier:auth.verifier})});
+ if(!r.ok)throw Error('Не вдалося увійти. Перевір адресу повернення в Spotify.');
+ const data=await r.json();
+ token=data.access_token; expiry=Date.now()+(data.expires_in-60)*1000;
+ say('Spotify підключено. Можна починати.');
+}
+const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function api(query='',move){
+ const until=Number(localStorage.getItem(key+'-wait'));
+ if(Date.now()<until)throw Error('Ліміт Spotify. Повтори після '+new Date(until).toLocaleString('uk-UA'));
+ if(Date.now()>=expiry)throw Error('Увійди знову, щоб продовжити.');
+ const r=await fetch(endpoint+query,{method:move?'PUT':'GET',cache:'no-store',
+ headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+ body:move?JSON.stringify(move):undefined,signal:AbortSignal.timeout(30000)});
+ if(r.status===429){
+ const end=Date.now()+1000*Math.max(60,Number(r.headers.get('Retry-After'))||3600);
+ localStorage.setItem(key+'-wait',end);
+ throw Error('Spotify обмежив запити. Повтори після '+new Date(end).toLocaleString('uk-UA'));
+ }
+ if(r.status===401)token=null;
+ if(!r.ok)throw Error('Spotify повернув помилку '+r.status+'. Перевір доступ до плейлиста.');
+ return r.json();
+}
+async function read(){
+ const list=[];
+ for(;;){
+ const page=await api('?limit=50&offset='+list.length);
+ for(const row of page.items){
+ const t=row.item??row.track;
+ if(!t?.uri)throw Error('Є недоступні треки. Операцію зупинено.');
+ list.push(t.linked_from?.uri??t.uri);
+ }
+ if(list.length===page.total)return list;
+ if(!page.next||!page.items.length)throw Error('Отримано неповний список.');
+ }
+}
+function shuffled(list){
+ const a=list.slice();
+ for(let i=a.length-1;i>0;i--){
+ const j=Math.floor(Math.random()*(i+1));
+ [a[i],a[j]]=[a[j],a[i]];
+ }
+ return a;
+}
+const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+function save(){localStorage.setItem(key,JSON.stringify(plan))}
+async function run(restore){
+ if(busy)return;
+ busy=true;bar.removeAttribute('value');controls();say('Читаю плейлист…');
+ try{
+ const list=await read();
+ if(list.length<2)throw Error('Потрібно хоча б два треки.');
+ if(!restore&&(!plan?.pending||!equal([...list].sort(),[...plan.target].sort()))){
+ plan={original:list.slice(),target:shuffled(list),pending:true};save();
+ }
+ const target=restore?plan.original:plan.target;
+ if(!equal([...list].sort(),[...target].sort()))throw Error('Склад плейлиста змінився. Відновлення скасовано.');
+ bar.max=list.length;
+ for(let i=0;i<list.length;i++){
+ bar.value=i; say((restore?'Відновлюю':'Перемішую')+' · '+i+' / '+list.length);
+ if(list[i]===target[i])continue;
+ const j=list.indexOf(target[i],i+1);
+ if(j<0)throw Error('Порядок не збігається.');
+ await sleep(1600);
+ await api('',{range_start:j,insert_before:i,range_length:1});
+ list.splice(i,0,list.splice(j,1)[0]);
+ }
+ say('Перевіряю результат…');bar.value=list.length;
+ await sleep(2500);
+ if(!equal(await read(),target))throw Error('Spotify ще не підтвердив порядок. Повтори перевірку після оновлення плейлиста.');
+ plan.pending=false;save();
+ say((restore?'Порядок відновлено.':'Плейлист перемішано.')+' Перевірено всі треки ('+list.length+').');
+ }catch(e){say(e.message)}finally{busy=false;controls()}
+}
+mix.onclick=()=>run(false);
+undo.onclick=()=>{if(confirm('Відновити порядок перед останнім перемішуванням?'))run(true)};
+init().catch(e=>say(e.message)).finally(controls);
+</script></html>
